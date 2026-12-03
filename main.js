@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, shell, nativeImage, globalShortcut, dialog, nativeTheme, session, screen } = require('electron');
+const { app, BrowserWindow, Tray, Menu, shell, nativeImage, globalShortcut, dialog, nativeTheme, session, screen, clipboard } = require('electron');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
@@ -22,6 +22,7 @@ let latestTag = null; // 静默更新检查发现的最新版本(只在托盘提
 const statePath = () => path.join(app.getPath('userData'), 'window-state.json');
 const historyPath = () => path.join(app.getPath('userData'), 'watch-history.json');
 const updateCheckPath = () => path.join(app.getPath('userData'), 'update-check.json');
+const settingsPath = () => path.join(app.getPath('userData'), 'settings.json');
 
 function loadJSON(p, fallback) {
   try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return fallback; }
@@ -43,8 +44,7 @@ function loadHistory() {
   return Array.isArray(list) ? list.filter((it) => it && isInternal(it.url)) : [];
 }
 
-function saveHistory(list) { saveHistoryImpl(list); }
-function saveHistoryImpl(list) { saveJSON(historyPath(), list.slice(0, 50)); }
+function saveHistory(list) { saveJSON(historyPath(), list.slice(0, 50)); }
 
 function cleanTitle(t) {
   // 详情页标题形如「剧名_高清完整版全集免费观看_红果短剧」,剥掉 SEO 尾巴只留剧名
@@ -61,7 +61,7 @@ function recordVisit(url, title) {
   if (!DETAIL_RE.test(url)) return;
   const list = loadHistory().filter((it) => it.url !== url);
   list.unshift({ url, title: cleanTitle(title), time: Date.now() });
-  saveHistoryImpl(list);
+  saveHistory(list);
   if (tray) setTrayMenu();
 }
 
@@ -94,7 +94,8 @@ function saveState() {
     saveJSON(statePath(), {
       x: b.x, y: b.y, width: b.width, height: b.height,
       maximized: win.isMaximized(),
-      fullscreen: win.isFullScreen()
+      fullscreen: win.isFullScreen(),
+      zoomFactor: win.webContents.getZoomFactor() // 记住 Ctrl+ +/- 调整过的页面缩放
     });
   } catch {}
 }
@@ -215,6 +216,65 @@ function feedbackUrl() {
     '问题描述:'
   ].join('\n');
   return `https://github.com/${REPO}/issues/new?title=${encodeURIComponent('【反馈】')}&body=${encodeURIComponent(body)}`;
+}
+
+// ---------- 用户设置(存本地 JSON):主题跟随 / 全局媒体键 ----------
+function loadSettings() {
+  const s = loadJSON(settingsPath(), {});
+  return { themeFollowSystem: s.themeFollowSystem === true, mediaKeys: s.mediaKeys === true };
+}
+
+function applyTheme() {
+  // 默认强制深色标题栏(与站点暗色主题一致),可选跟随系统
+  nativeTheme.themeSource = loadSettings().themeFollowSystem ? 'system' : 'dark';
+}
+
+function toggleThemeFollowSystem(item) {
+  const s = loadSettings();
+  s.themeFollowSystem = item.checked;
+  saveJSON(settingsPath(), s);
+  applyTheme();
+  refreshMenus();
+}
+
+// 全局媒体键(可选):用系统媒体键控制站内播放/暂停。
+// 全局注册会抢占其他播放器的媒体键,所以默认关闭,由用户在菜单里主动开启
+function registerMediaKeys() {
+  return globalShortcut.register('MediaPlayPause', mediaPlayPause);
+}
+
+function toggleMediaKeys(item) {
+  const s = loadSettings();
+  if (item.checked) {
+    if (registerMediaKeys()) {
+      s.mediaKeys = true;
+    } else {
+      s.mediaKeys = false;
+      msgBox({ type: 'warning', title: '媒体键', message: '媒体播放键注册失败,可能被其他程序占用' });
+    }
+  } else {
+    globalShortcut.unregister('MediaPlayPause');
+    s.mediaKeys = false;
+  }
+  saveJSON(settingsPath(), s);
+  refreshMenus();
+}
+
+// 媒体键:有正在播放的就暂停,否则恢复播放第一个视频
+function mediaPlayPause() {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.executeJavaScript(`(() => {
+    const all = [...document.querySelectorAll('video,audio')];
+    const active = all.filter((v) => !v.paused && !v.ended);
+    if (active.length) { active.forEach((v) => v.pause()); return; }
+    const v = document.querySelector('video') || document.querySelector('audio');
+    if (v) v.play().catch(() => {});
+  })()`, true).catch(() => {});
+}
+
+function refreshMenus() {
+  if (tray) setTrayMenu();
+  Menu.setApplicationMenu(buildMenu()); // 让菜单的勾选状态同步
 }
 
 // ---------- 应用内检查更新 ----------
@@ -381,6 +441,34 @@ function createWindow() {
   win.webContents.on('page-title-updated', (_e, title) => {
     recordVisit(win.webContents.getURL() || '', title);
   });
+
+  // 恢复上次的页面缩放(Ctrl+ +/- 调整过的比例)
+  win.webContents.on('dom-ready', () => {
+    const zf = Number(st.zoomFactor);
+    if (Number.isFinite(zf) && zf > 0.3 && zf < 5 && Math.abs(win.webContents.getZoomFactor() - zf) > 0.01) {
+      win.webContents.setZoomFactor(zf);
+    }
+  });
+
+  // 基础右键菜单:远程站点默认没有右键菜单,补上复制/粘贴等常用操作
+  win.webContents.on('context-menu', (_e, params) => {
+    const template = [];
+    if (params.isEditable) {
+      template.push({ role: 'cut', label: '剪切' }, { role: 'copy', label: '复制' }, { role: 'paste', label: '粘贴' });
+    } else if (params.selectionText) {
+      template.push({ role: 'copy', label: '复制' });
+    }
+    if (params.linkURL) {
+      if (template.length) template.push({ type: 'separator' });
+      template.push(
+        { label: '复制链接地址', click: () => clipboard.writeText(params.linkURL) },
+        { label: '在浏览器中打开链接', click: () => { if (isWebUrl(params.linkURL)) shell.openExternal(params.linkURL); } }
+      );
+    }
+    if (template.length) template.push({ type: 'separator' });
+    template.push({ role: 'selectAll', label: '全选' }, { role: 'reload', label: '刷新' });
+    Menu.buildFromTemplate(template).popup({ window: win });
+  });
 }
 
 // ---------- 托盘 ----------
@@ -404,8 +492,10 @@ function setTrayMenu() {
     { label: '检查更新', click: () => { showWin(); checkUpdate(true); } },
     { label: '反馈问题', click: () => shell.openExternal(feedbackUrl()) },
     { type: 'separator' },
+    { label: '标题栏跟随系统主题', type: 'checkbox', checked: loadSettings().themeFollowSystem, click: toggleThemeFollowSystem },
+    { label: '全局媒体键(播放/暂停)', type: 'checkbox', checked: loadSettings().mediaKeys, click: toggleMediaKeys },
     { label: '开机自启', type: 'checkbox', checked: isAutoLaunch(), click: toggleAutoLaunch },
-    { label: '清空观看记录', click: () => { saveHistoryImpl([]); setTrayMenu(); } },
+    { label: '清空观看记录', click: () => { saveHistory([]); setTrayMenu(); } },
     { type: 'separator' },
     { label: '退出', click: () => { quitting = true; app.quit(); } }
   ]));
@@ -461,8 +551,10 @@ function buildMenu() {
         { label: '检查更新', click: () => checkUpdate(true) },
         { label: '反馈问题', click: () => shell.openExternal(feedbackUrl()) },
         { type: 'separator' },
+        { label: '标题栏跟随系统主题', type: 'checkbox', checked: loadSettings().themeFollowSystem, click: toggleThemeFollowSystem },
+        { label: '全局媒体键(播放/暂停)', type: 'checkbox', checked: loadSettings().mediaKeys, click: toggleMediaKeys },
         { label: '开机自启', type: 'checkbox', checked: isAutoLaunch(), click: toggleAutoLaunch },
-        { label: '清空观看记录', click: () => { saveHistoryImpl([]); setTrayMenu(); } }
+        { label: '清空观看记录', click: () => { saveHistory([]); setTrayMenu(); } }
       ]
     },
     {
@@ -485,8 +577,8 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     app.setAppUserModelId(APP_USER_MODEL_ID);
-    // 深色原生标题栏,与站点暗色主题一致
-    nativeTheme.themeSource = 'dark';
+    // 标题栏主题:默认深色,可在菜单里改成跟随系统
+    applyTheme();
 
     // 权限守卫:Electron 默认放行所有权限请求(摄像头/麦克风/通知等),这里只放行全屏
     const ALLOWED_PERMISSIONS = new Set(['fullscreen']);
@@ -508,6 +600,9 @@ if (!gotLock) {
     Menu.setApplicationMenu(buildMenu());
     globalShortcut.register('Control+Shift+B', bossKey) ||
       console.warn('[hongguo] Ctrl+Shift+B 快捷键注册失败,可能被其他程序占用');
+    if (loadSettings().mediaKeys) {
+      registerMediaKeys() || console.warn('[hongguo] 媒体键注册失败,可能被其他程序占用');
+    }
     createWindow();
     if (!createTray()) console.warn('[hongguo] 托盘创建失败,关闭窗口将直接退出');
     maybeAutoCheckUpdate();
