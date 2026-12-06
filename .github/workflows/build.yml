@@ -65,12 +65,22 @@ jobs:
       - name: Prepare release notes
         shell: bash
         run: |
-          cat > release-notes.md <<EOF
-          ## SHA-256
-          \`${{ steps.sha.outputs.hash }}\`
-
-          > ⚠️ 请仅从本仓库 Releases 页下载安装包;其他站点(网盘/下载站/聚合站)分发的 exe 无法保证未被篡改,认准上方校验值(或 checksums.sha256 侧车文件)。
-          EOF
+          # 「更新内容」取自打标签那个提交的正文(标题下面的要点列表),会原样出现在发布页,所以要面向用户来写;
+          # 提交没有正文时退回标题
+          {
+            echo "## 更新内容"
+            echo
+            BODY=$(git log -1 --format=%b | sed '/^[[:space:]]*$/d')
+            echo "${BODY:-$(git log -1 --format=%s)}"
+            echo
+            echo "覆盖安装即可,观看记录不受影响。"
+            echo
+            echo "## SHA-256"
+            echo "\`${{ steps.sha.outputs.hash }}\`"
+            echo
+            echo "> ⚠️ 请仅从本仓库 Releases 页下载安装包;其他站点(网盘/下载站/聚合站)分发的 exe 无法保证未被篡改,认准上方校验值(或 checksums.sha256 侧车文件)。"
+          } > release-notes.md
+          cat release-notes.md
       # softprops/action-gh-release@v2
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
