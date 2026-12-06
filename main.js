@@ -7,10 +7,12 @@ const fs = require('fs');
 const HOME_URL = 'https://hongguoduanju.com/';
 const HOST_RE = /(^|\.)hongguoduanju\.com$/i;
 const DETAIL_RE = /hongguoduanju\.com\/detail/i;
+const PLAYER_RE = /hongguoduanju\.com\/player/i;
 const REPO = 'huyang-md/hongguo-desktop-wrapper';
 const RELEASES_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
 const APP_USER_MODEL_ID = 'com.github.huyang-md.hongguoduanju';
+const SPEED_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 
 let win = null;
 let tray = null;
@@ -18,11 +20,17 @@ let quitting = false;
 let miniMode = false;
 let miniState = null; // 进入小窗前的 { bounds, maximized, fullscreen }
 let latestTag = null; // 静默更新检查发现的最新版本(只在托盘提示,不弹窗)
+let currentSpeed = 1;
+let pendingSeek = null; // 「继续上次观看」:等待播放页就绪后跳转的位置 { t, until }
+let resumeKey = '';    // 上次写入续播记录的播放页地址,用来避免频繁重建托盘菜单
+// 开机静默启动(--hidden):进程启动后创建的第一个窗口不弹出,只在托盘待命;之后重建的窗口正常显示
+let launchHidden = process.argv.includes('--hidden');
 
 const statePath = () => path.join(app.getPath('userData'), 'window-state.json');
 const historyPath = () => path.join(app.getPath('userData'), 'watch-history.json');
 const updateCheckPath = () => path.join(app.getPath('userData'), 'update-check.json');
 const settingsPath = () => path.join(app.getPath('userData'), 'settings.json');
+const resumePath = () => path.join(app.getPath('userData'), 'resume.json');
 
 function loadJSON(p, fallback) {
   try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return fallback; }
@@ -35,6 +43,24 @@ function saveJSON(p, data) {
     fs.writeFileSync(tmp, JSON.stringify(data));
     fs.renameSync(tmp, p);
   } catch {}
+}
+
+// ---------- 用户设置(存本地 JSON) ----------
+function loadSettings() {
+  const s = loadJSON(settingsPath(), {});
+  return {
+    themeFollowSystem: s.themeFollowSystem === true,
+    mediaKeys: s.mediaKeys === true,
+    playbackRate: SPEED_STEPS.includes(s.playbackRate) ? s.playbackRate : 1,
+    disableGpu: s.disableGpu === true,
+    startHidden: s.startHidden === true
+  };
+}
+
+// 兼容模式(关闭硬件加速)必须在 app ready 之前设置才生效:
+// 部分显卡/驱动下硬件解码会黑屏、只有声音没画面或花屏,关掉后改用软件渲染
+if (loadSettings().disableGpu) {
+  try { app.disableHardwareAcceleration(); } catch {}
 }
 
 // ---------- 本地观看历史(只记你在官网看过哪些详情页,存本地 JSON) ----------
@@ -63,6 +89,78 @@ function recordVisit(url, title) {
   list.unshift({ url, title: cleanTitle(title), time: Date.now() });
   saveHistory(list);
   if (tray) setTrayMenu();
+}
+
+// ---------- 断点续播:记住看到哪一集的第几秒,一键接着看 ----------
+function loadResume() {
+  const r = loadJSON(resumePath(), null);
+  if (!r || !isInternal(r.playerUrl) || !PLAYER_RE.test(r.playerUrl) || !Number.isFinite(r.t)) return null;
+  // 标题只用于托盘文案,缺失或不是字符串时给个兜底,免得构造菜单时出错
+  return { playerUrl: r.playerUrl, t: Math.max(0, Math.floor(r.t)), title: typeof r.title === 'string' ? r.title : '上次观看' };
+}
+
+function fmtTime(sec) {
+  const s = Math.floor(sec % 60);
+  const m = Math.floor(sec / 60);
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function clearResume() {
+  saveJSON(resumePath(), null);
+  resumeKey = '';
+  if (tray) setTrayMenu();
+}
+
+// 每 5 秒读一次播放页里媒体元素的播放位置(只读),存到本地
+function trackProgress() {
+  if (!win || win.isDestroyed()) return;
+  const url = win.webContents.getURL();
+  if (!PLAYER_RE.test(url)) return;
+  // 只读查询,不带用户手势标记(userGesture),不给页面凭空制造一次「用户操作」
+  win.webContents.executeJavaScript(`(() => {
+    const v = document.querySelector('video') || document.querySelector('audio');
+    return v ? { t: v.currentTime, d: v.duration, done: v.ended } : null;
+  })()`, false).then((p) => {
+    if (!p || !win || win.isDestroyed()) return;
+    const cur = win.webContents.getURL();
+    if (!PLAYER_RE.test(cur)) return;
+    const key = cur.split('#')[0];
+    // 这一集已经看到片尾:没什么可「继续」的,撤掉它的续播记录,免得「继续上次观看」跳到最后几秒
+    if (p.done === true || (Number.isFinite(p.d) && p.d - p.t < 5)) {
+      const r = loadResume();
+      if (r && r.playerUrl === key) clearResume();
+      return;
+    }
+    if (!(p.t > 3)) return;
+    saveJSON(resumePath(), { playerUrl: key, title: cleanTitle(win.webContents.getTitle()), t: Math.floor(p.t), time: Date.now() });
+    if (key !== resumeKey) { // 只在换了剧集时刷新托盘文案
+      resumeKey = key;
+      if (tray) setTrayMenu();
+    }
+  }).catch(() => {});
+}
+
+function continueLast() {
+  const r = loadResume();
+  if (!r) return;
+  showWin();
+  pendingSeek = { t: r.t, until: Date.now() + 30000 };
+  win.loadURL(r.playerUrl);
+}
+
+// 请求「继续观看」后:等播放页的媒体就绪,跳到上次位置并播放(30 秒内有效)
+function seekTick() {
+  if (!pendingSeek || !win || win.isDestroyed()) return;
+  if (Date.now() > pendingSeek.until) { pendingSeek = null; return; }
+  win.webContents.executeJavaScript(`(() => {
+    if (!${PLAYER_RE}.test(location.href)) return 'nav';
+    const v = document.querySelector('video') || document.querySelector('audio');
+    if (!v || (!v.src && !v.currentSrc)) return 'nomedia';
+    if (v.readyState < 1) return 'loading';
+    v.currentTime = ${pendingSeek.t};
+    v.play().catch(() => {});
+    return 'ok';
+  })()`, true).then((res) => { if (res === 'ok') pendingSeek = null; }).catch(() => {});
 }
 
 // ---------- 窗口状态记忆 ----------
@@ -201,9 +299,41 @@ function isAutoLaunch() {
   return app.isPackaged && app.getLoginItemSettings().openAtLogin;
 }
 
+// 开机自启时如果勾了「静默启动」,就带 --hidden 参数启动:只在托盘待命,不弹窗口
+function applyAutoLaunch(enabled, hidden) {
+  if (!app.isPackaged) return;
+  app.setLoginItemSettings({ openAtLogin: enabled, args: hidden ? ['--hidden'] : [] });
+}
+
 function toggleAutoLaunch(item) {
-  if (!app.isPackaged) return; // 开发模式写入 electron.exe 无意义,直接忽略
-  app.setLoginItemSettings({ openAtLogin: item.checked });
+  applyAutoLaunch(item.checked, loadSettings().startHidden); // 开发模式无意义,直接忽略
+}
+
+function toggleStartHidden(item) {
+  const s = loadSettings();
+  s.startHidden = item.checked;
+  saveJSON(settingsPath(), s);
+  if (isAutoLaunch()) applyAutoLaunch(true, s.startHidden);
+  refreshMenus();
+}
+
+// ---------- 兼容模式(关闭硬件加速):黑屏/只有声音/花屏时的兜底,重启生效 ----------
+function toggleDisableGpu(item) {
+  const s = loadSettings();
+  s.disableGpu = item.checked;
+  saveJSON(settingsPath(), s);
+  refreshMenus();
+  msgBox({
+    type: 'info',
+    title: '兼容模式',
+    message: s.disableGpu ? '已开启兼容模式(关闭硬件加速)' : '已关闭兼容模式',
+    detail: '重启应用后生效。出现黑屏、只有声音没画面、画面花屏时,可以开启这个选项。',
+    buttons: ['立即重启', '稍后重启'],
+    defaultId: 1,
+    cancelId: 1
+  }).then(({ response }) => {
+    if (response === 0) { quitting = true; app.relaunch(); app.quit(); }
+  });
 }
 
 // ---------- 用户反馈入口:预填版本信息,直达 GitHub 新建 Issue ----------
@@ -216,19 +346,6 @@ function feedbackUrl() {
     '问题描述:'
   ].join('\n');
   return `https://github.com/${REPO}/issues/new?title=${encodeURIComponent('【反馈】')}&body=${encodeURIComponent(body)}`;
-}
-
-// ---------- 用户设置(存本地 JSON):主题跟随 / 全局媒体键 / 播放倍速 ----------
-const SPEED_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
-let currentSpeed = 1;
-
-function loadSettings() {
-  const s = loadJSON(settingsPath(), {});
-  return {
-    themeFollowSystem: s.themeFollowSystem === true,
-    mediaKeys: s.mediaKeys === true,
-    playbackRate: SPEED_STEPS.includes(s.playbackRate) ? s.playbackRate : 1
-  };
 }
 
 function applyTheme() {
@@ -329,6 +446,30 @@ function stepPlaybackRate(dir) {
   const idx = SPEED_STEPS.indexOf(currentSpeed);
   const next = SPEED_STEPS[Math.min(SPEED_STEPS.length - 1, Math.max(0, idx + dir))];
   if (next !== currentSpeed) setPlaybackRate(next, true);
+}
+
+// ---------- 画中画:把当前视频弹成系统级的置顶小窗 ----------
+// 站点播放器给 <video> 加了 disablepictureinpicture 属性(它只提供自家的小窗),不摘掉的话浏览器会直接拒绝进入。
+// 只在进入前摘掉;退出时——不管是走我们的菜单,还是点小窗自己的关闭按钮——原样加回去,不改变站点播放器的默认状态。
+function togglePictureInPicture() {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.executeJavaScript(`(async () => {
+    if (document.pictureInPictureElement) { await document.exitPictureInPicture(); return 'exit'; }
+    const v = document.querySelector('video');
+    if (!v) return 'none';
+    const restore = () => { v.setAttribute('disablepictureinpicture', ''); };
+    if (v.disablePictureInPicture) {
+      v.removeAttribute('disablepictureinpicture');
+      v.addEventListener('leavepictureinpicture', restore, { once: true });
+    }
+    try { await v.requestPictureInPicture(); return 'on'; } catch (e) { restore(); return 'fail:' + (e && e.name); }
+  })()`, true).then((res) => {
+    if (res === 'none') {
+      msgBox({ type: 'info', title: '画中画', message: '当前页面没有可播放的视频' });
+    } else if (String(res).startsWith('fail')) {
+      msgBox({ type: 'warning', title: '画中画', message: '无法进入画中画,请先开始播放视频后再试' });
+    }
+  }).catch(() => {});
 }
 
 // ---------- 清理缓存:只清网页缓存文件,不动 Cookie/登录状态/观看记录 ----------
@@ -435,6 +576,9 @@ function createWindow() {
   // 恢复位置前校验:保存的位置必须仍在可见屏幕范围内(多屏拔屏场景)
   const useSavedPos = Number.isFinite(st.x) && Number.isFinite(st.y)
     && isBoundsVisible({ x: st.x, y: st.y, width, height });
+  // 开机静默启动(--hidden):窗口保持在托盘,不弹出(只对启动后的第一个窗口生效)
+  const startHidden = launchHidden;
+  launchHidden = false;
   win = new BrowserWindow({
     ...(useSavedPos ? { x: st.x, y: st.y } : {}),
     width,
@@ -446,6 +590,8 @@ function createWindow() {
     autoHideMenuBar: true,
     icon: path.join(__dirname, 'assets', 'icon.png'),
     show: false,
+    // 开机静默启动:窗口一直藏在托盘,让页面也处于后台状态(定时器节流),否则渲染器会把它当成可见页面一直保持活跃
+    ...(startHidden ? { paintWhenInitiallyHidden: false } : {}),
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
@@ -457,7 +603,7 @@ function createWindow() {
   if (st.maximized) win.maximize();
   if (st.fullscreen) win.setFullScreen(true);
 
-  win.once('ready-to-show', () => win.show());
+  win.once('ready-to-show', () => { if (!startHidden) win.show(); });
   win.loadURL(HOME_URL);
 
   // 防抖保存窗口状态:崩溃/强杀也不丢
@@ -552,11 +698,15 @@ function setTrayMenu() {
         click: () => { showWin(); if (win) win.loadURL(it.url); }
       }))
     : [{ label: '暂无观看记录', enabled: false }];
+  const resume = loadResume();
+  const s = loadSettings();
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '显示红果短剧', click: showWin },
+    ...(resume ? [{ label: `继续上次观看  ${resume.title.slice(0, 16)} · ${fmtTime(resume.t)}`, click: continueLast }] : []),
     { label: '最近看过', submenu: histItems },
     { type: 'separator' },
     { label: miniMode ? '退出小窗置顶' : '小窗置顶 (430×760)', click: () => { showWin(); toggleMini(); } },
+    { label: '画中画', click: () => { showWin(); togglePictureInPicture(); } },
     { label: '老板键 Ctrl+Shift+B', click: bossKey },
     { type: 'separator' },
     ...(latestTag ? [{ label: `发现新版本 v${latestTag} —— 点击前往下载`, click: () => shell.openExternal(RELEASES_PAGE) }] : []),
@@ -564,11 +714,14 @@ function setTrayMenu() {
     { label: '反馈问题', click: () => shell.openExternal(feedbackUrl()) },
     { label: '播放倍速', submenu: speedItems((r) => { showWin(); setPlaybackRate(r, false); }) },
     { label: '清理缓存', click: clearCacheFlow },
+    { label: '打开数据文件夹', click: () => shell.openPath(app.getPath('userData')) },
     { type: 'separator' },
-    { label: '标题栏跟随系统主题', type: 'checkbox', checked: loadSettings().themeFollowSystem, click: toggleThemeFollowSystem },
-    { label: '全局媒体键(播放/暂停)', type: 'checkbox', checked: loadSettings().mediaKeys, click: toggleMediaKeys },
+    { label: '标题栏跟随系统主题', type: 'checkbox', checked: s.themeFollowSystem, click: toggleThemeFollowSystem },
+    { label: '全局媒体键(播放/暂停)', type: 'checkbox', checked: s.mediaKeys, click: toggleMediaKeys },
     { label: '开机自启', type: 'checkbox', checked: isAutoLaunch(), click: toggleAutoLaunch },
-    { label: '清空观看记录', click: () => { saveHistory([]); setTrayMenu(); } },
+    { label: '开机静默启动(只在托盘待命)', type: 'checkbox', checked: s.startHidden, click: toggleStartHidden },
+    { label: '兼容模式(关闭硬件加速,重启生效)', type: 'checkbox', checked: s.disableGpu, click: toggleDisableGpu },
+    { label: '清空观看记录', click: () => { saveHistory([]); clearResume(); } },
     { type: 'separator' },
     { label: '退出', click: () => { quitting = true; app.quit(); } }
   ]));
@@ -601,6 +754,7 @@ function createTray() {
 
 // ---------- 应用菜单(按 Alt 显示) ----------
 function buildMenu() {
+  const s = loadSettings();
   return Menu.buildFromTemplate([
     {
       label: '视图',
@@ -619,7 +773,9 @@ function buildMenu() {
     {
       label: '功能',
       submenu: [
+        { label: '继续上次观看', enabled: !!loadResume(), click: continueLast },
         { label: '小窗置顶', click: toggleMini },
+        { label: '画中画', click: togglePictureInPicture },
         { label: '老板键(隐藏/唤出,全局生效)', click: bossKey },
         { label: '检查更新', click: () => checkUpdate(true) },
         { label: '反馈问题', click: () => shell.openExternal(feedbackUrl()) },
@@ -627,11 +783,14 @@ function buildMenu() {
         { label: '倍速 +1 档', accelerator: 'Control+Shift+Up', click: () => stepPlaybackRate(1) },
         { label: '倍速 -1 档', accelerator: 'Control+Shift+Down', click: () => stepPlaybackRate(-1) },
         { label: '清理缓存', click: clearCacheFlow },
+        { label: '打开数据文件夹', click: () => shell.openPath(app.getPath('userData')) },
         { type: 'separator' },
-        { label: '标题栏跟随系统主题', type: 'checkbox', checked: loadSettings().themeFollowSystem, click: toggleThemeFollowSystem },
-        { label: '全局媒体键(播放/暂停)', type: 'checkbox', checked: loadSettings().mediaKeys, click: toggleMediaKeys },
+        { label: '标题栏跟随系统主题', type: 'checkbox', checked: s.themeFollowSystem, click: toggleThemeFollowSystem },
+        { label: '全局媒体键(播放/暂停)', type: 'checkbox', checked: s.mediaKeys, click: toggleMediaKeys },
         { label: '开机自启', type: 'checkbox', checked: isAutoLaunch(), click: toggleAutoLaunch },
-        { label: '清空观看记录', click: () => { saveHistory([]); setTrayMenu(); } }
+        { label: '开机静默启动(只在托盘待命)', type: 'checkbox', checked: s.startHidden, click: toggleStartHidden },
+        { label: '兼容模式(关闭硬件加速,重启生效)', type: 'checkbox', checked: s.disableGpu, click: toggleDisableGpu },
+        { label: '清空观看记录', click: () => { saveHistory([]); clearResume(); } }
       ]
     },
     {
@@ -648,7 +807,11 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', showWin);
+  // 再次启动时:带 --continue 参数(可用于做「继续观看」桌面快捷方式)则接着上次看,否则只是唤出窗口
+  app.on('second-instance', (_e, argv) => {
+    if (argv.includes('--continue')) continueLast();
+    else showWin();
+  });
   app.on('before-quit', () => { quitting = true; });
   app.on('will-quit', () => globalShortcut.unregisterAll());
 
@@ -682,8 +845,10 @@ if (!gotLock) {
     }
     currentSpeed = loadSettings().playbackRate;
     createWindow();
-    // 每秒检查一次:新一集开始播放时套用保存的倍速(默认 1× 时不做任何事)
-    setInterval(speedTick, 1000);
+    // 每秒:新一集开始时套用保存的倍速;处理「继续观看」的跳转
+    setInterval(() => { speedTick(); seekTick(); }, 1000);
+    // 每 5 秒:记录播放位置,用于「继续上次观看」
+    setInterval(trackProgress, 5000);
     if (!createTray()) console.warn('[hongguo] 托盘创建失败,关闭窗口将直接退出');
     maybeAutoCheckUpdate();
   });
