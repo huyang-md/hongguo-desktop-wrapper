@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, shell, nativeImage, globalShortcut, dialog, nativeTheme, session, screen, clipboard } = require('electron');
+const { app, BrowserWindow, Tray, Menu, shell, nativeImage, globalShortcut, dialog, nativeTheme, session, screen, clipboard, Notification } = require('electron');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
@@ -218,10 +218,17 @@ function feedbackUrl() {
   return `https://github.com/${REPO}/issues/new?title=${encodeURIComponent('【反馈】')}&body=${encodeURIComponent(body)}`;
 }
 
-// ---------- 用户设置(存本地 JSON):主题跟随 / 全局媒体键 ----------
+// ---------- 用户设置(存本地 JSON):主题跟随 / 全局媒体键 / 播放倍速 ----------
+const SPEED_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+let currentSpeed = 1;
+
 function loadSettings() {
   const s = loadJSON(settingsPath(), {});
-  return { themeFollowSystem: s.themeFollowSystem === true, mediaKeys: s.mediaKeys === true };
+  return {
+    themeFollowSystem: s.themeFollowSystem === true,
+    mediaKeys: s.mediaKeys === true,
+    playbackRate: SPEED_STEPS.includes(s.playbackRate) ? s.playbackRate : 1
+  };
 }
 
 function applyTheme() {
@@ -277,6 +284,69 @@ function refreshMenus() {
   Menu.setApplicationMenu(buildMenu()); // 让菜单的勾选状态同步
 }
 
+// ---------- 播放倍速:把速度写进页面里的 video/audio 元素(只操作播放器,不碰站点接口) ----------
+function speedItems(onPicked) {
+  return SPEED_STEPS.map((r) => ({
+    label: r === 1 ? '1×(默认)' : `${r}×`,
+    type: 'radio',
+    checked: currentSpeed === r,
+    click: () => onPicked(r)
+  }));
+}
+
+// 只对「刚开始播放」的媒体应用倍速:新一集片头(currentTime < 1)套用我们保存的速度,
+// 这样换集后倍速不会丢;播放到一半时如果用户用站内播放器自己改了速度,这里不去抢,避免两边来回覆盖。
+// 默认 1× 时完全不干预页面。
+function speedTick() {
+  if (!win || win.isDestroyed() || currentSpeed === 1) return;
+  win.webContents.executeJavaScript(`(() => {
+    for (const v of document.querySelectorAll('video,audio')) {
+      if (!v.paused && !v.ended && v.currentTime < 1 && v.playbackRate !== ${currentSpeed}) v.playbackRate = ${currentSpeed};
+    }
+  })()`, true).catch(() => {});
+}
+
+// 用户主动选择倍速:立即作用于页面里所有媒体
+function setPlaybackRate(rate, notify) {
+  currentSpeed = rate;
+  const s = loadSettings();
+  s.playbackRate = rate;
+  saveJSON(settingsPath(), s);
+  if (win && !win.isDestroyed()) {
+    win.webContents.executeJavaScript(`(() => {
+      for (const v of document.querySelectorAll('video,audio')) v.playbackRate = ${rate};
+    })()`, true).catch(() => {});
+  }
+  refreshMenus();
+  if (notify) {
+    try {
+      new Notification({ title: '红果短剧', body: `播放倍速 ${rate}×`, silent: true }).show();
+    } catch {}
+  }
+}
+
+function stepPlaybackRate(dir) {
+  const idx = SPEED_STEPS.indexOf(currentSpeed);
+  const next = SPEED_STEPS[Math.min(SPEED_STEPS.length - 1, Math.max(0, idx + dir))];
+  if (next !== currentSpeed) setPlaybackRate(next, true);
+}
+
+// ---------- 清理缓存:只清网页缓存文件,不动 Cookie/登录状态/观看记录 ----------
+async function clearCacheFlow() {
+  try {
+    const before = await session.defaultSession.getCacheSize();
+    await session.defaultSession.clearCache();
+    msgBox({
+      type: 'info',
+      title: '清理缓存',
+      message: `缓存已清理,释放 ${(before / 1048576).toFixed(1)} MB`,
+      detail: '只清理了网页缓存文件,登录状态和观看记录不受影响。'
+    });
+  } catch {
+    msgBox({ type: 'warning', title: '清理缓存', message: '清理缓存失败,请稍后重试' });
+  }
+}
+
 // ---------- 应用内检查更新 ----------
 const SAFE_RELEASE_URL = new RegExp(`^https://github\\.com/${REPO}/releases/[^\\s]+$`);
 
@@ -308,7 +378,8 @@ async function fetchLatestRelease() {
 }
 
 function msgBox(opts) {
-  const parent = win && !win.isDestroyed() ? win : undefined;
+  // 窗口隐藏(缩在托盘)时不挂父窗口,避免弹窗被藏到后面
+  const parent = win && !win.isDestroyed() && win.isVisible() ? win : undefined;
   return parent ? dialog.showMessageBox(parent, opts) : dialog.showMessageBox(opts);
 }
 
@@ -491,6 +562,8 @@ function setTrayMenu() {
     ...(latestTag ? [{ label: `发现新版本 v${latestTag} —— 点击前往下载`, click: () => shell.openExternal(RELEASES_PAGE) }] : []),
     { label: '检查更新', click: () => { showWin(); checkUpdate(true); } },
     { label: '反馈问题', click: () => shell.openExternal(feedbackUrl()) },
+    { label: '播放倍速', submenu: speedItems((r) => { showWin(); setPlaybackRate(r, false); }) },
+    { label: '清理缓存', click: clearCacheFlow },
     { type: 'separator' },
     { label: '标题栏跟随系统主题', type: 'checkbox', checked: loadSettings().themeFollowSystem, click: toggleThemeFollowSystem },
     { label: '全局媒体键(播放/暂停)', type: 'checkbox', checked: loadSettings().mediaKeys, click: toggleMediaKeys },
@@ -550,6 +623,10 @@ function buildMenu() {
         { label: '老板键(隐藏/唤出,全局生效)', click: bossKey },
         { label: '检查更新', click: () => checkUpdate(true) },
         { label: '反馈问题', click: () => shell.openExternal(feedbackUrl()) },
+        { label: '播放倍速', submenu: speedItems((r) => setPlaybackRate(r, false)) },
+        { label: '倍速 +1 档', accelerator: 'Control+Shift+Up', click: () => stepPlaybackRate(1) },
+        { label: '倍速 -1 档', accelerator: 'Control+Shift+Down', click: () => stepPlaybackRate(-1) },
+        { label: '清理缓存', click: clearCacheFlow },
         { type: 'separator' },
         { label: '标题栏跟随系统主题', type: 'checkbox', checked: loadSettings().themeFollowSystem, click: toggleThemeFollowSystem },
         { label: '全局媒体键(播放/暂停)', type: 'checkbox', checked: loadSettings().mediaKeys, click: toggleMediaKeys },
@@ -603,7 +680,10 @@ if (!gotLock) {
     if (loadSettings().mediaKeys) {
       registerMediaKeys() || console.warn('[hongguo] 媒体键注册失败,可能被其他程序占用');
     }
+    currentSpeed = loadSettings().playbackRate;
     createWindow();
+    // 每秒检查一次:新一集开始播放时套用保存的倍速(默认 1× 时不做任何事)
+    setInterval(speedTick, 1000);
     if (!createTray()) console.warn('[hongguo] 托盘创建失败,关闭窗口将直接退出');
     maybeAutoCheckUpdate();
   });
