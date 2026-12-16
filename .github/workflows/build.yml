@@ -75,6 +75,8 @@ jobs:
             echo
             echo "覆盖安装即可,观看记录不受影响。"
             echo
+            echo "下载慢?可在安装包链接前加 https://gh-proxy.com/ 前缀加速(第三方公益代理,转发的是仓库原件;下载后请核对下方校验值)。"
+            echo
             echo "## SHA-256"
             echo "\`${{ steps.sha.outputs.hash }}\`"
             echo
