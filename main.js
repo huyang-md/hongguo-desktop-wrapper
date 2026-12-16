@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, shell, nativeImage, globalShortcut, dialog, nativeTheme, session, screen, clipboard, Notification } = require('electron');
+const { app, BrowserWindow, Tray, Menu, shell, nativeImage, globalShortcut, dialog, nativeTheme, session, screen, clipboard } = require('electron');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
@@ -13,6 +13,8 @@ const RELEASES_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
 const APP_USER_MODEL_ID = 'com.github.huyang-md.hongguoduanju';
 const SPEED_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+const APP_NAME = '剧壳';
+const LEGACY_USER_DATA = 'HongguoDuanju'; // v1.6.0 及之前的应用名,老用户的数据目录是 %APPDATA%\HongguoDuanju
 
 let win = null;
 let tray = null;
@@ -24,7 +26,8 @@ let currentSpeed = 1;
 let pendingSeek = null; // 「继续上次观看」:等待播放页就绪后跳转的位置 { t, until }
 let resumeKey = '';    // 上次写入续播记录的播放页地址,用来避免频繁重建托盘菜单
 // 开机静默启动(--hidden):进程启动后创建的第一个窗口不弹出,只在托盘待命;之后重建的窗口正常显示
-let launchHidden = process.argv.includes('--hidden');
+const startedHidden = process.argv.includes('--hidden');
+let launchHidden = startedHidden;
 
 const statePath = () => path.join(app.getPath('userData'), 'window-state.json');
 const historyPath = () => path.join(app.getPath('userData'), 'watch-history.json');
@@ -44,6 +47,29 @@ function saveJSON(p, data) {
     fs.renameSync(tmp, p);
   } catch {}
 }
+
+// ---------- 改名迁移:应用由「红果短剧」更名为「剧壳」 ----------
+// 数据目录跟着应用名走(%APPDATA%\<应用名>)。老用户升级后如果直接用新目录,登录状态、观看记录、设置
+// 就全都"不见了",所以必须在任何代码碰到数据目录之前先搬迁:新目录还没用过、旧目录还在,就把整个目录
+// 改名搬过来(同一个盘上改名是瞬间完成的,登录状态也原样保留)。
+let migratedFromLegacy = false;
+(function migrateUserData() {
+  const current = app.getPath('userData');
+  const legacy = path.join(path.dirname(current), LEGACY_USER_DATA);
+  if (current === legacy || !fs.existsSync(legacy)) return;
+  // 启动时 Chromium 已经先建好了一个空的新目录,这里只认「空的或还不存在」为没用过
+  let empty = true;
+  try { empty = fs.readdirSync(current).length === 0; } catch (e) { if (e.code !== 'ENOENT') return; }
+  if (!empty) return; // 新目录已经有数据(搬过一次,或本来就是新用户):不动旧目录,免得覆盖
+  try {
+    if (fs.existsSync(current)) fs.rmdirSync(current);
+    fs.renameSync(legacy, current);
+    migratedFromLegacy = true;
+  } catch {
+    // 旧目录被占用搬不动(比如杀毒软件正在扫描):这次先继续用旧目录,下次启动再试
+    app.setPath('userData', legacy);
+  }
+})();
 
 // ---------- 用户设置(存本地 JSON) ----------
 function loadSettings() {
@@ -80,7 +106,7 @@ function cleanTitle(t) {
     .filter(Boolean);
   const seo = /(红果短剧|免费|全集|高清完整版|在线观看|短剧官网|完整版)/;
   while (parts.length > 1 && seo.test(parts[parts.length - 1])) parts.pop();
-  return (parts.join(' ') || '红果短剧').slice(0, 40);
+  return (parts.join(' ') || '短剧').slice(0, 40);
 }
 
 function recordVisit(url, title) {
@@ -228,6 +254,8 @@ function showWin() {
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
+  // 更名说明在静默启动时一直等着,现在窗口打开了,弹出来
+  if (pendingRenameNotice) setTimeout(notifyRenamed, 500);
 }
 
 // ---------- 老板键:直接暂停页面里所有正在播放的媒体,再隐藏窗口 ----------
@@ -296,13 +324,46 @@ function toggleMini() {
 
 // ---------- 开机自启(仅打包版有意义) ----------
 function isAutoLaunch() {
-  return app.isPackaged && app.getLoginItemSettings().openAtLogin;
+  // executableWillLaunchAtLogin 只看「这个 exe 会不会在登录时被启动」,不管带不带 --hidden;
+  // openAtLogin 会连启动参数一起比对,开了静默启动反而读成 false(实测确认)
+  return app.isPackaged && app.getLoginItemSettings().executableWillLaunchAtLogin;
 }
 
 // 开机自启时如果勾了「静默启动」,就带 --hidden 参数启动:只在托盘待命,不弹窗口
 function applyAutoLaunch(enabled, hidden) {
   if (!app.isPackaged) return;
   app.setLoginItemSettings({ openAtLogin: enabled, args: hidden ? ['--hidden'] : [] });
+}
+
+// 改名接力:v1.6.0 及之前版本的开机自启项指向同目录下那个已经卸掉的旧 exe,升级后就不工作了。
+// Electron 的查询是按「哪个 exe 会被启动」匹配的,所以要拿旧 exe 的路径去问;
+// 安装目录没变(按包名),所以旧 exe 就在当前 exe 的旁边。正常只在升级后的第一次启动命中
+function carryOverAutoLaunch() {
+  try {
+    const legacyExe = path.join(path.dirname(process.execPath), `${LEGACY_USER_DATA}.exe`);
+    if (!app.getLoginItemSettings({ path: legacyExe }).executableWillLaunchAtLogin) return;
+    applyAutoLaunch(true, loadSettings().startHidden);
+    // 更早的版本按应用名写自启项,那条同样指向旧 exe,一并清掉(没有也不碍事)
+    app.setLoginItemSettings({ openAtLogin: false, name: LEGACY_USER_DATA });
+  } catch {}
+}
+
+// 数据目录搬迁只发生在老用户升级后的第一次启动:说明一下应用改名了。
+// 不用系统通知(见 flashInPage 的说明),改用普通对话框;开机静默启动时窗口藏着,等用户打开窗口再弹
+let pendingRenameNotice = false;
+
+function notifyRenamed() {
+  pendingRenameNotice = false;
+  msgBox({
+    type: 'info',
+    title: APP_NAME,
+    message: '应用已由「红果短剧」更名为「剧壳」',
+    detail: '功能和数据都不变:登录状态、观看记录、设置都已自动带过来。如果任务栏上固定过旧图标,请取消固定后重新固定一次。',
+    buttons: ['确定'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true
+  }).catch(() => {});
 }
 
 function toggleAutoLaunch(item) {
@@ -435,11 +496,33 @@ function setPlaybackRate(rate, notify) {
     })()`, true).catch(() => {});
   }
   refreshMenus();
-  if (notify) {
-    try {
-      new Notification({ title: '红果短剧', body: `播放倍速 ${rate}×`, silent: true }).show();
-    } catch {}
-  }
+  if (notify) flashInPage(`播放倍速 ${rate}×`);
+}
+
+// 页面顶部浮一条提示,1.2 秒后淡出。
+// 不用系统通知:Windows 的通知机制要求开始菜单里有一个与「应用名」同名的快捷方式,没有就自建一个
+// (实测会留下一个卸载时删不掉的 Juke.lnk 快捷方式),所以一律在页面内提示
+function flashInPage(text) {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.executeJavaScript(`(() => {
+    let el = document.getElementById('juke-flash');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'juke-flash';
+      Object.assign(el.style, {
+        position: 'fixed', left: '50%', top: '14px', transform: 'translateX(-50%)',
+        zIndex: '2147483647', padding: '8px 16px', borderRadius: '18px',
+        background: 'rgba(0, 0, 0, 0.72)', color: '#fff',
+        font: '600 15px/1.2 "Microsoft YaHei", system-ui, sans-serif',
+        pointerEvents: 'none', opacity: '0', transition: 'opacity .3s'
+      });
+      (document.body || document.documentElement).appendChild(el);
+    }
+    el.textContent = ${JSON.stringify(text)};
+    el.style.opacity = '1';
+    clearTimeout(window.__jukeFlashTimer);
+    window.__jukeFlashTimer = setTimeout(() => { el.style.opacity = '0'; }, 1200);
+  })()`, false).catch(() => {});
 }
 
 function stepPlaybackRate(dir) {
@@ -528,7 +611,7 @@ function showUpdateDialog(tag, url) {
   msgBox({
     type: 'info',
     title: '发现新版本',
-    message: `红果短剧桌面客户端 ${tag} 已发布`,
+    message: `${APP_NAME} ${tag} 已发布`,
     detail: '前往 Releases 页下载新安装包,覆盖安装即可,观看记录不受影响。',
     buttons: ['前往下载', '以后再说'],
     defaultId: 0,
@@ -549,7 +632,7 @@ async function checkUpdate(interactive) {
         // 自动检查保持静默:只更新托盘菜单和 tooltip,不抢焦点
         latestTag = tag;
         if (tray) setTrayMenu();
-        if (tray) tray.setToolTip(`红果短剧 —— 发现新版本 v${tag},托盘菜单可前往下载`);
+        if (tray) tray.setToolTip(`${APP_NAME} —— 发现新版本 v${tag},托盘菜单可前往下载`);
       }
     } else if (interactive) {
       latestTag = null;
@@ -585,7 +668,7 @@ function createWindow() {
     height,
     minWidth: 400,
     minHeight: 640,
-    title: '红果短剧',
+    title: APP_NAME,
     backgroundColor: '#101014',
     autoHideMenuBar: true,
     icon: path.join(__dirname, 'assets', 'icon.png'),
@@ -603,7 +686,11 @@ function createWindow() {
   if (st.maximized) win.maximize();
   if (st.fullscreen) win.setFullScreen(true);
 
-  win.once('ready-to-show', () => { if (!startHidden) win.show(); });
+  win.once('ready-to-show', () => {
+    if (!startHidden) win.show();
+    // 静默启动时不弹,等用户打开窗口(showWin)再说
+    if (pendingRenameNotice && !startHidden) setTimeout(notifyRenamed, 500);
+  });
   win.loadURL(HOME_URL);
 
   // 防抖保存窗口状态:崩溃/强杀也不丢
@@ -701,7 +788,7 @@ function setTrayMenu() {
   const resume = loadResume();
   const s = loadSettings();
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: '显示红果短剧', click: showWin },
+    { label: `显示${APP_NAME}`, click: showWin },
     ...(resume ? [{ label: `继续上次观看  ${resume.title.slice(0, 16)} · ${fmtTime(resume.t)}`, click: continueLast }] : []),
     { label: '最近看过', submenu: histItems },
     { type: 'separator' },
@@ -746,7 +833,7 @@ function createTray() {
     tray = null;
     return false;
   }
-  tray.setToolTip('红果短剧');
+  tray.setToolTip(APP_NAME);
   setTrayMenu();
   tray.on('click', showWin);
   return true;
@@ -850,6 +937,8 @@ if (!gotLock) {
     // 每 5 秒:记录播放位置,用于「继续上次观看」
     setInterval(trackProgress, 5000);
     if (!createTray()) console.warn('[hongguo] 托盘创建失败,关闭窗口将直接退出');
+    carryOverAutoLaunch();
+    if (migratedFromLegacy) pendingRenameNotice = true; // 窗口显示出来后弹更名说明(showWin / ready-to-show 里处理)
     maybeAutoCheckUpdate();
   });
 }
